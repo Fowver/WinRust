@@ -5,6 +5,7 @@ mod start;
 mod start_pins_ui;
 mod radio;
 mod calendar;
+mod lunar;
 mod tiles;
 mod menus;
 mod admin;
@@ -381,7 +382,8 @@ struct NetworkSnapshot {
 
 // ---------- geometry ----------
 
-const CAL_H: i32 = 340; // the month
+const CAL_TOP: i32 = 84; // live clock header + lunar subtitle + divider
+const CAL_H: i32 = 404; // clock header + month title + weekdays + 6x7 lunar grid
 const REM_ROWS: usize = 3; // the reminders of the picked day that fit under the month
 const REM_H: i32 = 76 + 30 * REM_ROWS as i32 + 8; // the reminders: title, input, rows
 const NOTE_Y: i32 = CAL_H + REM_H; // the notifications start below the reminders
@@ -463,12 +465,17 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             v
         }
         Kind::Cal => {
-            let mut v = vec![(r(w - 84, 10, w - 52, 42), Act::CalPrev), (r(w - 48, 10, w - 16, 42), Act::CalNext), (r(16, 10, w - 100, 42), Act::CalToday)];
+            let mut v = vec![
+                (r(16, 10, w - 16, CAL_TOP - 6), Act::CalToday),
+                (r(w - 84, CAL_TOP + 4, w - 52, CAL_TOP + 36), Act::CalPrev),
+                (r(w - 48, CAL_TOP + 4, w - 16, CAL_TOP + 36), Act::CalNext),
+                (r(16, CAL_TOP + 4, w - 100, CAL_TOP + 36), Act::CalToday),
+            ];
             let (y, m) = CAL.get();
             let (first, dim) = cal_grid(y, m);
             v.extend((1..=dim).map(|d| {
                 let (col, row) = ((first + d - 1) % 7, (first + d - 1) / 7);
-                (r(18 + 42 * col, 84 + 40 * row, 60 + 42 * col, 120 + 40 * row), Act::CalDay(d))
+                (r(18 + 42 * col, CAL_TOP + 64 + 42 * row, 60 + 42 * col, CAL_TOP + 104 + 42 * row), Act::CalDay(d))
             }));
             v.push((rem_add(w), Act::RemAdd));
             v.extend((0..crate::rem::on_day(pick_day()).len().min(REM_ROWS)).map(|i| (rem_del(w, i as i32), Act::RemDel(i))));

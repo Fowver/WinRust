@@ -145,40 +145,89 @@ pub(super) unsafe fn paint_quick(dc: HDC, k: Kind, w: i32, h: i32, f_txt: HFONT,
         text(dc, "\u{E713}", gear, if hg { pal().accent } else { pal().text }, DT_CENTER);
 }
 
-pub(super) unsafe fn paint_cal(dc: HDC, w: i32, f_txt: HFONT, f_small: HFONT, f_glyph: HFONT, f_title: HFONT, f_semi: HFONT, f_gs: HFONT, f_label: HFONT) {
+pub(super) unsafe fn paint_cal(dc: HDC, w: i32, f_txt: HFONT, f_small: HFONT, f_glyph: HFONT, f_title: HFONT, f_big: HFONT, f_semi: HFONT, f_gs: HFONT, f_label: HFONT, f_tiny: HFONT) {
     let card = card();
     let over = OVER.get();
     let hot = |a: Act| over == Some(a);
     let g = |a: Act, rc: RECT, from: u32, to: u32, rad: i32| glow(dc, rc.top * 4096 + rc.left + 1_000_000, hot(a), rc, from, to, rad);
+        // Live clock header + Gregorian and Chinese lunar date subtitle (clickable to jump back to today).
+        let now_st = display_now();
+        SelectObject(dc, f_big);
+        text(dc, &format!("{:02}:{:02}:{:02}", now_st.wHour, now_st.wMinute, now_st.wSecond), r(18, 10, w - 18, 52), pal().text, DT_LEFT);
+        let lunar_today = lunar::full_date(now_st.wYear as i32, now_st.wMonth as i32, now_st.wDay as i32);
+        let sub_date = if lunar_today.is_empty() {
+            format!("{}年{}月{}日", now_st.wYear, now_st.wMonth, now_st.wDay)
+        } else {
+            format!("{}年{}月{}日 {lunar_today}", now_st.wYear, now_st.wMonth, now_st.wDay)
+        };
+        SelectObject(dc, f_small);
+        text(dc, &sub_date, r(18, 52, w - 18, 74), pal().accent, DT_LEFT);
+        fill(dc, r(16, CAL_TOP - 2, w - 16, CAL_TOP - 1), pal().line, 0);
+
         let (y, m) = CAL.get();
         SelectObject(dc, f_title);
-        text(dc, &month_title(y, m), r(16, 10, w - 100, 42), pal().text, DT_LEFT);
+        text(dc, &month_title(y, m), r(16, CAL_TOP + 4, w - 100, CAL_TOP + 36), pal().text, DT_LEFT);
+        let prev_rc = r(w - 84, CAL_TOP + 4, w - 52, CAL_TOP + 36);
+        let next_rc = r(w - 48, CAL_TOP + 4, w - 16, CAL_TOP + 36);
+        g(Act::CalPrev, prev_rc, pal().bg, mix(pal().bg, pal().text, 0.08), sc(8));
+        g(Act::CalNext, next_rc, pal().bg, mix(pal().bg, pal().text, 0.08), sc(8));
         SelectObject(dc, f_glyph);
-        text(dc, "\u{E70E}", r(w - 84, 10, w - 52, 42), pal().text, DT_CENTER);
-        text(dc, "\u{E70D}", r(w - 48, 10, w - 16, 42), pal().text, DT_CENTER);
+        text(dc, "\u{E70E}", prev_rc, pal().text, DT_CENTER);
+        text(dc, "\u{E70D}", next_rc, pal().text, DT_CENTER);
         SelectObject(dc, f_small);
         for (i, d) in weekday_initials().iter().enumerate() {
-            text(dc, d, r(18 + 42 * i as i32, 54, 60 + 42 * i as i32, 78), pal().dim, DT_CENTER);
+            text(dc, d, r(18 + 42 * i as i32, CAL_TOP + 38, 60 + 42 * i as i32, CAL_TOP + 60), pal().dim, DT_CENTER);
         }
         let (first, dim) = cal_grid(y, m);
+        let (py, pm) = if m == 1 { (y - 1, 12) } else { (y, m - 1) };
+        let prev_dim = cal_grid(py, pm).1;
+        let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
         let n = crate::rem::now();
         let picked = pick_day();
-        SelectObject(dc, f_txt);
-        for d in 1..=dim {
-            let (col, row) = ((first + d - 1) % 7, (first + d - 1) / 7);
-            let cell = r(18 + 42 * col, 84 + 40 * row, 60 + 42 * col, 120 + 40 * row);
-            let today = (n.0, n.1, n.2) == (y, m, d);
-            if today {
-                fill(dc, cell, pal().accent, sc(18));
-            } else if picked == (y, m, d) {
-                fill(dc, cell, mix(pal().bg, pal().text, 0.14), sc(18)); // the day the reminders below are for
+        for slot in 0..42 {
+            let (col, row) = (slot % 7, slot / 7);
+            let (cy, cm, cd, in_month) = if slot < first {
+                (py, pm, prev_dim - (first - 1 - slot), false)
+            } else if slot < first + dim {
+                (y, m, slot - first + 1, true)
             } else {
-                g(Act::CalDay(d), cell, pal().bg, mix(pal().bg, pal().text, 0.07), sc(18));
+                (ny, nm, slot - first - dim + 1, false)
+            };
+            let cell = r(18 + 42 * col, CAL_TOP + 64 + 42 * row, 60 + 42 * col, CAL_TOP + 104 + 42 * row);
+            let today = (n.0, n.1, n.2) == (cy, cm, cd);
+            if today && in_month {
+                fill(dc, cell, pal().accent, sc(8));
+            } else if in_month && picked == (cy, cm, cd) {
+                fill(dc, cell, mix(pal().bg, pal().text, 0.14), sc(8)); // the day the reminders below are for
+            } else if in_month {
+                g(Act::CalDay(cd), cell, pal().bg, mix(pal().bg, pal().text, 0.07), sc(8));
             }
-            text(dc, &d.to_string(), cell, if today { pal().bg } else { pal().text }, DT_CENTER);
-            if !crate::rem::on_day((y, m, d)).is_empty() {
-                let (cx, by) = ((cell.left + cell.right) / 2, cell.bottom - sc(7)); // a dot: something is set for this day
-                fill(dc, RECT { left: cx - sc(2), top: by, right: cx + sc(2), bottom: by + sc(4) }, if today { pal().bg } else { pal().accent }, sc(4));
+            let day_fg = if today && in_month {
+                on_accent()
+            } else if in_month {
+                pal().text
+            } else {
+                mix(pal().bg, pal().dim, 0.55)
+            };
+            SelectObject(dc, f_txt);
+            text(dc, &cd.to_string(), r(18 + 42 * col, CAL_TOP + 66 + 42 * row, 60 + 42 * col, CAL_TOP + 85 + 42 * row), day_fg, DT_CENTER);
+            let (sub, is_hl) = lunar::cell_label(cy, cm, cd);
+            let sub_fg = if today && in_month {
+                on_accent()
+            } else if in_month && is_hl {
+                pal().accent
+            } else if in_month {
+                pal().dim
+            } else if is_hl {
+                mix(pal().bg, pal().accent, 0.5)
+            } else {
+                mix(pal().bg, pal().dim, 0.45)
+            };
+            SelectObject(dc, f_tiny);
+            text(dc, &sub, r(18 + 42 * col, CAL_TOP + 84 + 42 * row, 60 + 42 * col, CAL_TOP + 102 + 42 * row), sub_fg, DT_CENTER);
+            if in_month && !crate::rem::on_day((cy, cm, cd)).is_empty() {
+                let (dx, dy) = (cell.right - sc(7), cell.top + sc(4)); // top-right dot so it never overlaps the lunar text
+                fill(dc, RECT { left: dx, top: dy, right: dx + sc(4), bottom: dy + sc(4) }, if today { on_accent() } else { pal().accent }, sc(4));
             }
         }
         // reminders for the picked day
