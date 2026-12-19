@@ -135,6 +135,31 @@ pub(super) unsafe fn bar_anim(hwnd: HWND) {
     SetTimer(hwnd, 5, 15, None);
 }
 
+/// Snaps the bar straight to its shown or hidden position without the slide animation (e.g. fullscreen enter/exit).
+pub(super) unsafe fn bar_snap(hwnd: HWND) {
+    let target = if FULLSCREEN.load(Relaxed) || ((i18n::style::autohide() || mac_dock()) && DESK_HIDE.load(Relaxed)) { 0.0 } else { 1.0 };
+    KillTimer(hwnd, 5);
+    BAR_P.set(target);
+    if mac_dock() {
+        liquid::tilt(hwnd, if leans() { lie(target) } else { 0.0 });
+    }
+    if target == 0.0 {
+        ShowWindow(hwnd, SW_HIDE);
+        mac::corner_hide();
+    } else {
+        let (px, py) = bar_pos();
+        SetWindowPos(hwnd, HWND_TOPMOST, px, py, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        if mac_dock() {
+            liquid::refresh(hwnd);
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
+    shelf::update();
+    if mac_dock() {
+        mac::corner_place(hwnd);
+    }
+}
+
 pub(super) unsafe fn bar_step(hwnd: HWND) {
     // hides for a fullscreen game or video, and with "auto-hide" on while the pointer is away (never otherwise: not over the desktop, not in any style)
     // (and the macOS dock while it lies over an app that fills the screen: mac::covered)

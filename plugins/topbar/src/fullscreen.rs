@@ -273,7 +273,7 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
             hide_tip(hwnd);
             thumbs::hide_preview();
         }
-        bar_anim(hwnd);
+        bar_snap(hwnd);
     }
     // the 250 ms watch is only needed while the pointer decides (auto-hide, dock, bar away); otherwise
     // the foreground event, ABN_FULLSCREENAPP and the 1 s tick call this
