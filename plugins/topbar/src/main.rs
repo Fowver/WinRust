@@ -237,6 +237,7 @@ struct TIcon {
     cb: u32,        // uCallbackMessage
     ver: u32,       // NIM_SETVERSION value; >= 4 means the NOTIFYICON_VERSION_4 message format
     hidden: bool,
+    show_tip: bool,
     tip: String,
     key: String, // owner exe file name, lower-case: what the "keep on the bar" choice is stored under
 }
@@ -345,7 +346,7 @@ mod tray_flyout_tests {
             TRAYFLY.set(flyout);
             const CALLBACK: u32 = WM_APP + 16;
             TAPPS.set(vec![TIcon { hwnd: owner, uid: 7, guid: [0; 16], icon: null_mut(), cb: CALLBACK,
-                ver: 0, hidden: false, tip: String::new(), key: "tray-test".into() }]);
+                ver: 0, hidden: false, show_tip: false, tip: String::new(), key: "tray-test".into() }]);
             let at = (sc(18) << 16 | sc(18)) as LPARAM;
             for (click, release) in [(WM_LBUTTONDOWN, WM_LBUTTONUP), (WM_RBUTTONDOWN, WM_RBUTTONUP)] {
                 fly_proc(flyout, click, 0, at);
@@ -822,7 +823,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 thumbs::hide_preview(); // another app's
                 let cx = tip_cx(&bar_layout(hwnd), h);
-                show_tip(if h >= 0 { mac::label(h) } else { tip_text(h) }, cx);
+                if h > TAPP && h < TAPP + 100 {
+                    if tray::tray_hover_settle(hwnd, h, cx) {
+                        hide_tip(hwnd);
+                    } else {
+                        show_tip(tip_text(h), cx);
+                    }
+                } else {
+                    show_tip(if h >= 0 { mac::label(h) } else { tip_text(h) }, cx);
+                }
                 if h >= 1 {
                     SetTimer(hwnd, 42, 900, None);
                 }
@@ -833,8 +842,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let h = HOT.get();
             if h != NONE && !fly::any_open() {
                 let cx = tip_cx(&bar_layout(hwnd), h);
-                // an app button with windows shows their live previews (#92), anything else its tip
-                if !thumbs::show_preview(h, cx) {
+                if h > TAPP && h < TAPP + 100 {
+                    thumbs::hide_preview();
+                    if tray::tray_hover_settle(hwnd, h, cx) {
+                        hide_tip(hwnd);
+                    } else {
+                        show_tip(tip_text(h), cx);
+                    }
+                } else if !thumbs::show_preview(h, cx) {
+                    // an app button with windows shows their live previews (#92), anything else its tip
                     thumbs::hide_preview();
                     show_tip(tip_text(h), cx);
                 }
@@ -978,6 +994,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 return 0;
             }
             let h = hit(hwnd, (lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+            tray::tray_hover(tray::bar_tray_icon(h));
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
             if HOT.replace(h) != h {
@@ -993,6 +1010,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }
         WM_MOUSELEAVE => {
+            tray::tray_hover_leave();
             hide_tip(hwnd);
             KillTimer(hwnd, 42); // (not the previews: they are above the dock, and the pointer leaves it to reach them)
             HOT.set(-1);

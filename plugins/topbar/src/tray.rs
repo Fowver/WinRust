@@ -86,6 +86,9 @@ fn own_icon(guid: &[u8; 16]) -> bool {
 /// WM_COPYDATA (dwData 1) from Shell_NotifyIcon: u32 magic, u32 NIM_*, then the platform-neutral NOTIFYICONDATA
 /// (32-bit handles): hWnd@12 uID@16 uFlags@20 callback@24 hIcon@28 dwState@288 mask@292 version@808 guid@944.
 pub(crate) const TRAY_DATA: usize = 964;
+const NIF_SHOWTIP: u32 = 0x80;
+pub(crate) const NIN_POPUPOPEN: u32 = 0x0406;
+pub(crate) const NIN_POPUPCLOSE: u32 = 0x0407;
 
 /// The process that owns a window, 0 when it is gone.
 unsafe fn window_pid(h: HWND) -> u32 {
@@ -132,7 +135,7 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) -> bool {
                             t[j].hwnd = h;
                             j
                         } else {
-                            t.push(TIcon { hwnd: h, uid, guid, icon: null_mut(), cb: 0, ver: 0, hidden: false, tip: String::new(), key: n.to_string() });
+                            t.push(TIcon { hwnd: h, uid, guid, icon: null_mut(), cb: 0, ver: 0, hidden: false, show_tip: false, tip: String::new(), key: n.to_string() });
                             changed = true;
                             t.len() - 1
                         }
@@ -169,6 +172,11 @@ pub(crate) unsafe fn tray_msg(d: &[u8]) -> bool {
                         x.tip = tip;
                         changed = true;
                     }
+                }
+                if flags & NIF_SHOWTIP != 0 {
+                    x.show_tip = true;
+                } else if flags & 4 != 0 {
+                    x.show_tip = false;
                 }
                 if flags & 8 != 0 && u(292) & 1 != 0 {
                     let hidden = u(288) & 1 != 0; // NIS_HIDDEN
@@ -396,6 +404,117 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
 
 thread_local! {
     static LAST_CLICK: Cell<(usize, u32, u32)> = const { Cell::new((0, 0, 0)) }; // (icon window, icon id, tick) of the last left click
+    static HOVER_ICON: Cell<Option<(HWND, u32, u32, u32)>> = const { Cell::new(None) }; // (hwnd, uid, cb, ver) currently hovered
+    static POPUP_OPEN: Cell<bool> = const { Cell::new(false) }; // whether NIN_POPUPOPEN was posted for HOVER_ICON
+}
+
+/// Posts a single notification-area callback event using the format matching the icon's version.
+unsafe fn tray_post(t: (HWND, u32, u32, u32), ev: u32, pt: POINT) {
+    let (hwnd, uid, cb, ver) = t;
+    if cb == 0 || hwnd.is_null() {
+        return;
+    }
+    if ver >= 4 {
+        PostMessageW(hwnd, cb, ((pt.x as u32 & 0xffff) | (pt.y as u32) << 16) as usize, (ev | (uid & 0xffff) << 16) as isize);
+    } else {
+        PostMessageW(hwnd, cb, uid as usize, ev as isize);
+    }
+}
+
+/// Looks up the tray icon metadata for a main-bar hit-test id (`TAPP + 1..`).
+pub(crate) fn bar_tray_icon(h: i32) -> Option<(HWND, u32, u32, u32, bool)> {
+    if h <= TAPP || h >= TAPP + 100 {
+        return None;
+    }
+    bar_idx()
+        .get((h - TAPP - 1) as usize)
+        .and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| (x.hwnd, x.uid, x.cb, x.ver, x.show_tip))))
+}
+
+/// Forwards hover `WM_MOUSEMOVE` to the hovered tray icon, and `NIN_POPUPCLOSE` when leaving a v4 popup.
+pub(crate) unsafe fn tray_hover(cur: Option<(HWND, u32, u32, u32, bool)>) {
+    let next = cur.map(|(hwnd, uid, cb, ver, _)| (hwnd, uid, cb, ver));
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    if let Some(prev) = HOVER_ICON.get()
+        && prev != next.unwrap_or((null_mut(), 0, 0, 0))
+        && POPUP_OPEN.replace(false)
+        && prev.3 >= 4
+    {
+        tray_post(prev, NIN_POPUPCLOSE, pt);
+    }
+    HOVER_ICON.set(next);
+    if let Some(t) = next {
+        tray_post(t, WM_MOUSEMOVE, pt);
+    }
+}
+
+/// Clears the current hover state and sends `NIN_POPUPCLOSE` if a v4 popup was opened.
+pub(crate) unsafe fn tray_hover_leave() {
+    tray_hover(None);
+}
+
+/// Immediately sends `NIN_POPUPOPEN` for the currently hovered v4 icon (used by overflow flyout and secondary bars).
+pub(crate) unsafe fn tray_hover_open_now() {
+    if let Some(t) = HOVER_ICON.get()
+        && t.3 >= 4
+        && !POPUP_OPEN.replace(true)
+    {
+        let mut pt: POINT = zeroed();
+        GetCursorPos(&mut pt);
+        tray_post(t, NIN_POPUPOPEN, pt);
+    }
+}
+
+/// Called when the bar's hover timer settles on a tray icon.
+/// Returns `true` when the app's own popup should suppress topbar's text tooltip.
+pub(crate) unsafe fn tray_hover_settle(bar: HWND, h: i32, cx: i32) -> bool {
+    let Some((hwnd, uid, cb, ver, show_tip)) = bar_tray_icon(h) else {
+        return false;
+    };
+    let t = (hwnd, uid, cb, ver);
+    let mut pt: POINT = zeroed();
+    GetCursorPos(&mut pt);
+    tray_post(t, WM_MOUSEMOVE, pt);
+    if ver >= 4 {
+        if !POPUP_OPEN.replace(true) {
+            tray_post(t, NIN_POPUPOPEN, pt);
+        }
+        if !show_tip {
+            return true;
+        }
+    }
+    // Check whether the owning process already showed a topmost popup just outside the bar near cx.
+    let owner_pid = window_pid(hwnd);
+    let mut r: RECT = zeroed();
+    if owner_pid != 0 && GetWindowRect(bar, &mut r) != 0 {
+        let points = if vert() {
+            if i18n::style::side() == i18n::style::Side::Left {
+                [POINT { x: r.right + sc(16), y: cx }, POINT { x: r.right + sc(48), y: cx }]
+            } else {
+                [POINT { x: r.left - sc(16), y: cx }, POINT { x: r.left - sc(48), y: cx }]
+            }
+        } else if at_top() {
+            [POINT { x: cx, y: r.bottom + sc(16) }, POINT { x: cx, y: r.bottom + sc(48) }]
+        } else {
+            [POINT { x: cx, y: r.top - sc(16) }, POINT { x: cx, y: r.top - sc(48) }]
+        };
+        for sp in points {
+            let w = WindowFromPoint(sp);
+            if !w.is_null() {
+                let root = GetAncestor(w, GA_ROOT);
+                let top = if !root.is_null() { root } else { w };
+                if top != bar
+                    && top != TIPWND.get()
+                    && window_pid(top) == owner_pid
+                    && (GetWindowLongW(top, GWL_EXSTYLE) & WS_EX_TOPMOST as i32) != 0
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Posts the same messages explorer would for a click on the icon; the app shows its own window or menu.
@@ -409,13 +528,7 @@ pub(crate) unsafe fn tray_click(t: (HWND, u32, u32, u32), left: bool) {
     AllowSetForegroundWindow(pid); // so the app can bring its popup menu to the front
     let mut pt: POINT = zeroed();
     GetCursorPos(&mut pt);
-    let post = |ev: u32| {
-        if ver >= 4 {
-            PostMessageW(hwnd, cb, ((pt.x as u32 & 0xffff) | (pt.y as u32) << 16) as usize, (ev | (uid & 0xffff) << 16) as isize);
-        } else {
-            PostMessageW(hwnd, cb, uid as usize, ev as isize);
-        }
-    };
+    let post = |ev: u32| tray_post(t, ev, pt);
     // what Explorer sends: the raw button messages always, plus NIN_SELECT / WM_CONTEXTMENU from version 3 on
     // (Explorer sends these for version 3 icons too, and icons that only show their menu on WM_CONTEXTMENU missed
     // the right click when it was sent only for version 4). Many apps open only on the button-up or the double click
@@ -561,7 +674,7 @@ mod tests {
                 m
             };
             TAPPS.set(vec![TIcon { hwnd: null_mut(), uid: 7, guid: [0; 16], icon: null_mut(), cb: 0, ver: 0,
-                hidden: false, tip: String::new(), key: "fixture".into() }]);
+                hidden: false, show_tip: false, tip: String::new(), key: "fixture".into() }]);
             assert!(!tray_msg(&message(1, 1, 0)), "a callback-only modify changes nothing drawn");
             let icon = LoadIconW(null_mut(), IDI_APPLICATION) as isize;
             assert!(tray_msg(&message(1, 2, icon)), "a new icon must reach the bar at once");
@@ -666,7 +779,7 @@ mod tests {
             let prior_bar = BAR.swap(bar as isize, Relaxed);
             let prior_fly = TRAYFLY.replace(overflow);
             TAPPS.set(vec![TIcon { hwnd: bar, uid: 7, guid: [0; 16], icon: null_mut(), cb: 0, ver: 0,
-                hidden: false, tip: String::new(), key: "fixture".into() }]);
+                hidden: false, show_tip: false, tip: String::new(), key: "fixture".into() }]);
             let query = |op: u32| {
                 let mut data = [0; 40];
                 data[4..8].copy_from_slice(&op.to_le_bytes());
@@ -767,6 +880,54 @@ mod tests {
         skip.push(gone);
         assert!(!taskband(&mut skip, 1, b, alive));
         assert!(skip.is_empty(), "closed windows are forgotten");
+    }
+
+    #[test]
+    fn hover_posts_mousemove_for_classic_and_v4_icons() {
+        unsafe {
+            let make = || CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(),
+                WS_POPUP, -28000, -24800, 10, 10, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            let (classic, v4) = (make(), make());
+            assert!(!classic.is_null() && !v4.is_null());
+            const CB: u32 = WM_APP + 32;
+            tray_hover_leave();
+            tray_hover(Some((classic, 5, CB, 0, false)));
+            let mut m = MSG::default();
+            assert_ne!(PeekMessageW(&mut m, classic, CB, CB, PM_REMOVE), 0);
+            assert_eq!((m.wParam, m.lParam), (5, WM_MOUSEMOVE as isize));
+
+            tray_hover(Some((v4, 6, CB, 4, false)));
+            assert_ne!(PeekMessageW(&mut m, v4, CB, CB, PM_REMOVE), 0);
+            assert_eq!(m.lParam as u32, WM_MOUSEMOVE | (6 << 16));
+            tray_hover_leave();
+            DestroyWindow(classic);
+            DestroyWindow(v4);
+        }
+    }
+
+    #[test]
+    fn v4_hover_open_and_leave_send_popup_messages() {
+        unsafe {
+            let owner = CreateWindowExW(WS_EX_NOACTIVATE, wide("STATIC").as_ptr(), null(),
+                WS_POPUP, -28000, -24700, 10, 10, null_mut(), null_mut(), GetModuleHandleW(null()), null());
+            assert!(!owner.is_null());
+            const CB: u32 = WM_APP + 33;
+            tray_hover_leave();
+            tray_hover(Some((owner, 8, CB, 4, false)));
+            tray_hover_open_now();
+            tray_hover_leave();
+            let mut seen = Vec::new();
+            let mut m = MSG::default();
+            while PeekMessageW(&mut m, owner, CB, CB, PM_REMOVE) != 0 {
+                seen.push(m.lParam as u32);
+            }
+            assert_eq!(seen, [
+                WM_MOUSEMOVE | (8 << 16),
+                NIN_POPUPOPEN | (8 << 16),
+                NIN_POPUPCLOSE | (8 << 16),
+            ]);
+            DestroyWindow(owner);
+        }
     }
 }
 

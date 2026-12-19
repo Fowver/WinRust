@@ -1,0 +1,37 @@
+name: build-topbar
+on:
+  push:
+    branches: [fix/tray-hover-popup]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy topbar
+        run: cargo clippy -p topbar --all-targets -- -D warnings
+      - name: Test topbar
+        run: cargo test -p topbar
+      - name: Build release topbar
+        run: cargo build --release -p topbar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: topbar-exe
+          path: target/release/topbar.exe
+      - name: Publish prerelease asset
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "topbar-custom"
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag target/release/topbar.exe --title "topbar custom build" --notes "Custom topbar build with tray hover WM_MOUSEMOVE / NIN_POPUPOPEN support" --prerelease
+          } else {
+            gh release upload $tag target/release/topbar.exe --clobber
+          }

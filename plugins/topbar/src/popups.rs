@@ -113,6 +113,7 @@ pub(super) unsafe fn fly_toggle() {
 }
 
 pub(super) unsafe fn hide_tray_flyout(window: HWND) {
+    tray::tray_hover_leave();
     TRAY_MENU_OWNER.set(0);
     KillTimer(window, 1);
     ShowWindow(window, SW_HIDE);
@@ -250,12 +251,23 @@ pub(super) unsafe extern "system" fn fly_proc(hwnd: HWND, msg: u32, wp: WPARAM, 
         WM_MOUSEMOVE => {
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
-            if FHOT.replace(cell_at(lp)) != cell_at(lp) {
+            let idx = cell_at(lp);
+            let icon = if idx >= 0 {
+                over_idx()
+                    .get(idx as usize)
+                    .and_then(|&k| TAPPS.with_borrow(|t| t.get(k).map(|x| (x.hwnd, x.uid, x.cb, x.ver, x.show_tip))))
+            } else {
+                None
+            };
+            tray::tray_hover(icon);
+            if FHOT.replace(idx) != idx {
+                tray::tray_hover_open_now();
                 InvalidateRect(hwnd, null(), 0);
             }
             0
         }
         WM_MOUSELEAVE => {
+            tray::tray_hover_leave();
             FHOT.set(-1);
             InvalidateRect(hwnd, null(), 0);
             0

@@ -606,12 +606,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         WM_MOUSEMOVE => {
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
             TrackMouseEvent(&mut tme);
-            let now = (hwnd, hit(hwnd, x));
+            let hit_id = hit(hwnd, x);
+            let icon = if (TAPP..TAPP + 64).contains(&hit_id) {
+                icons(hwnd)
+                    .get((hit_id - TAPP) as usize)
+                    .and_then(|&i| TAPPS.with_borrow(|t| t.get(i).map(|x| (x.hwnd, x.uid, x.cb, x.ver, x.show_tip))))
+            } else {
+                None
+            };
+            tray::tray_hover(icon);
+            let now = (hwnd, hit_id);
             if HOT.replace(now) != now {
+                tray::tray_hover_open_now();
                 InvalidateRect(hwnd, null(), 0);
             }
         }
         WM_MOUSELEAVE => {
+            tray::tray_hover_leave();
             HOT.set((null_mut(), NONE));
             InvalidateRect(hwnd, null(), 0);
         }
