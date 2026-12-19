@@ -164,14 +164,16 @@ fn wanted_work(m: [i32; 4]) -> [i32; 4] {
 }
 
 /// Hidden under a fullscreen window of its monitor, and with auto-hide while the pointer is away.
-pub(crate) unsafe fn update(main: HWND) {
+/// Returns `true` when any secondary bar's monitor is currently covered by a fullscreen window.
+pub(crate) unsafe fn update(main: HWND) -> bool {
     let list = bars();
     if list.is_empty() {
-        return;
+        return false;
     }
     let covered = fullscreen_monitors(main);
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
+    let mut any_fs = false;
     for (w, m) in list {
         let shown = IsWindowVisible(w) != 0;
         let b = bar_rect(m, height(), at_top());
@@ -182,15 +184,19 @@ pub(crate) unsafe fn update(main: HWND) {
             i18n::style::AutoHide::Smart => front_covers(w, b),
             i18n::style::AutoHide::Off => false,
         };
-        let show = !covered.contains(&m) && (!hides || over || fly::any_open());
+        let fs = covered.contains(&m);
+        any_fs |= fs;
+        let show = !fs && (!hides || over || fly::any_open());
         if show != shown {
             if show {
                 SetWindowPos(w, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+                InvalidateRect(w, null(), 0);
             } else {
                 ShowWindow(w, SW_HIDE);
             }
         }
     }
+    any_fs
 }
 
 pub(crate) unsafe fn invalidate() {

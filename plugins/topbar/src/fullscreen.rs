@@ -224,7 +224,7 @@ pub(super) fn hide_for_fullscreen(fullscreen: bool, start_open: bool) -> bool {
 
 pub(super) unsafe fn fs_update(hwnd: HWND) {
     update_remote_fg(GetForegroundWindow());
-    second::update(hwnd);
+    let sec_fs = second::update(hwnd);
     let fs = hide_for_fullscreen(fs_settled(fullscreen_now(hwnd)), fly::is_open(fly::Kind::Start));
     // a fullscreen game keeps the screen: the pointer at the bottom edge does not bring the bar (games park it at the
     // edges all the time); Win opens Start, which brings the bar with it
@@ -274,7 +274,7 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
         bar_snap(hwnd);
     }
     // Poll quickly while fullscreen so exiting F11/video restores the bar right away instead of waiting for the 1 s tick.
-    let poll_ms = if FULLSCREEN.load(Relaxed) || FS_OFF.get() != 0 {
+    let poll_ms = if FULLSCREEN.load(Relaxed) || sec_fs || FS_OFF.get() != 0 {
         50
     } else if i18n::style::autohide() || dock() || DESK_HIDE.load(Relaxed) {
         250
