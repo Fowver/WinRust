@@ -222,6 +222,18 @@ pub(super) fn hide_for_fullscreen(fullscreen: bool, start_open: bool) -> bool {
     fullscreen && !start_open
 }
 
+/// True when the foreground window is on a non-primary monitor (Windows only fires ABN_FULLSCREENAPP for the primary monitor).
+unsafe fn fg_on_secondary() -> bool {
+    let fg = GetForegroundWindow();
+    if fg.is_null() {
+        return false;
+    }
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut mi) != 0
+        && (mi.rcMonitor.left, mi.rcMonitor.top) != (0, 0)
+}
+
 pub(super) unsafe fn fs_update(hwnd: HWND) {
     update_remote_fg(GetForegroundWindow());
     let sec_fs = second::update(hwnd);
@@ -274,7 +286,7 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
         bar_snap(hwnd);
     }
     // Poll quickly while fullscreen so exiting F11/video restores the bar right away instead of waiting for the 1 s tick.
-    let poll_ms = if FULLSCREEN.load(Relaxed) || sec_fs || FS_OFF.get() != 0 {
+    let poll_ms = if FULLSCREEN.load(Relaxed) || sec_fs || (second::has_bars() && fg_on_secondary()) || FS_OFF.get() != 0 {
         50
     } else if i18n::style::autohide() || dock() || DESK_HIDE.load(Relaxed) {
         250

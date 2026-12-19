@@ -163,6 +163,10 @@ fn wanted_work(m: [i32; 4]) -> [i32; 4] {
     work(m, if i18n::style::autohide() { 0 } else { height() }, at_top())
 }
 
+pub(crate) fn has_bars() -> bool {
+    BARS.with_borrow(|b| !b.is_empty())
+}
+
 /// Hidden under a fullscreen window of its monitor, and with auto-hide while the pointer is away.
 /// Returns `true` when any secondary bar's monitor is currently covered by a fullscreen window.
 pub(crate) unsafe fn update(main: HWND) -> bool {
