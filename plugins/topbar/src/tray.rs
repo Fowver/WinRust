@@ -259,10 +259,10 @@ unsafe fn appbar_answer(d: &[u8]) -> LRESULT {
 /// Explorer's hidden taskbar has ABS_AUTOHIDE set so it yields its work area, which otherwise
 /// misleads apps like Feishu/Electron into positioning toast notifications over topbar.
 unsafe fn appbar_query_answer(d: &[u8]) -> Option<LRESULT> {
-    let (msg, _, pid) = appbar_request(d)?;
-    if pid == std::process::id() {
-        return None; // topbar's own remember_taskbar_state() / place() still talks to Explorer
+    if PASS_APPBAR.get() {
+        return None; // topbar's own remember_taskbar_state() still reads Explorer's saved state
     }
+    let (msg, _, _) = appbar_request(d)?;
     match msg {
         ABM_GETSTATE => Some(if i18n::style::autohide() { ABS_AUTOHIDE as LRESULT } else { 0 }),
         7 | 11 if !i18n::style::autohide() => Some(0), // ABM_GETAUTOHIDEBAR | ABM_GETAUTOHIDEBAREX
@@ -428,6 +428,7 @@ thread_local! {
     static LAST_CLICK: Cell<(usize, u32, u32)> = const { Cell::new((0, 0, 0)) }; // (icon window, icon id, tick) of the last left click
     static HOVER_ICON: Cell<Option<(HWND, u32, u32, u32)>> = const { Cell::new(None) }; // (hwnd, uid, cb, ver) currently hovered
     static POPUP_OPEN: Cell<bool> = const { Cell::new(false) }; // whether NIN_POPUPOPEN was posted for HOVER_ICON
+    pub(crate) static PASS_APPBAR: Cell<bool> = const { Cell::new(false) }; // true while topbar queries Explorer's own state
 }
 
 /// Posts a single notification-area callback event using the format matching the icon's version.
@@ -960,16 +961,19 @@ mod tests {
             d[0x38..0x3C].copy_from_slice(&pid.to_le_bytes());
             d
         };
-        let other_pid = std::process::id().wrapping_add(1);
+        let target_pid = std::process::id(); // shell32 writes the target Shell_TrayWnd PID here
         let want_state = if i18n::style::autohide() { ABS_AUTOHIDE as LRESULT } else { 0 };
         unsafe {
-            assert_eq!(appbar_query_answer(&make(ABM_GETSTATE, other_pid)), Some(want_state));
+            PASS_APPBAR.set(false);
+            assert_eq!(appbar_query_answer(&make(ABM_GETSTATE, target_pid)), Some(want_state));
             if !i18n::style::autohide() {
-                assert_eq!(appbar_query_answer(&make(7, other_pid)), Some(0)); // ABM_GETAUTOHIDEBAR
-                assert_eq!(appbar_query_answer(&make(11, other_pid)), Some(0)); // ABM_GETAUTOHIDEBAREX
+                assert_eq!(appbar_query_answer(&make(7, target_pid)), Some(0)); // ABM_GETAUTOHIDEBAR
+                assert_eq!(appbar_query_answer(&make(11, target_pid)), Some(0)); // ABM_GETAUTOHIDEBAREX
             }
-            assert_eq!(appbar_query_answer(&make(ABM_GETSTATE, std::process::id())), None);
-            assert_eq!(appbar_query_answer(&make(3, other_pid)), None); // ABM_SETPOS
+            assert_eq!(appbar_query_answer(&make(3, target_pid)), None); // ABM_SETPOS
+            PASS_APPBAR.set(true);
+            assert_eq!(appbar_query_answer(&make(ABM_GETSTATE, target_pid)), None);
+            PASS_APPBAR.set(false);
         }
     }
 }

@@ -53,7 +53,9 @@ pub(super) unsafe fn remember_taskbar_state() -> usize {
     let mut ab: APPBARDATA = zeroed();
     ab.cbSize = size_of::<APPBARDATA>() as u32;
     ab.hWnd = tb;
+    PASS_APPBAR.set(true);
     let s = SHAppBarMessage(ABM_GETSTATE, &mut ab);
+    PASS_APPBAR.set(false);
     let _ = std::fs::write(taskbar_state_file(), s.to_string());
     s
 }
