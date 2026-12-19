@@ -255,6 +255,22 @@ unsafe fn appbar_answer(d: &[u8]) -> LRESULT {
     1
 }
 
+/// Answers external processes' SHAppBarMessage read queries with topbar's own state and geometry.
+/// Explorer's hidden taskbar has ABS_AUTOHIDE set so it yields its work area, which otherwise
+/// misleads apps like Feishu/Electron into positioning toast notifications over topbar.
+unsafe fn appbar_query_answer(d: &[u8]) -> Option<LRESULT> {
+    let (msg, _, pid) = appbar_request(d)?;
+    if pid == std::process::id() {
+        return None; // topbar's own remember_taskbar_state() / place() still talks to Explorer
+    }
+    match msg {
+        ABM_GETSTATE => Some(if i18n::style::autohide() { ABS_AUTOHIDE as LRESULT } else { 0 }),
+        7 | 11 if !i18n::style::autohide() => Some(0), // ABM_GETAUTOHIDEBAR | ABM_GETAUTOHIDEBAREX
+        ABM_GETTASKBARPOS => Some(appbar_answer(d)),
+        _ => None,
+    }
+}
+
 /// WM_COPYDATA (dwData 3) from Shell_NotifyIconGetRect: u32 magic, u32 op, size, pad, hWnd@16 uID@20 guid@24.
 /// Op 1 wants the icon's left / top, op 2 its width / height, packed in one LRESULT.
 fn icon_query(d: &[u8]) -> Option<(u32, isize, u32, [u8; 16])> {
@@ -388,6 +404,12 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
         // SHAppBarMessage (our own bar's work-area reservation, ABM_SETSTATE...) also goes to "Shell_TrayWnd": hand it to explorer's
         // with a timeout: a hung explorer must not freeze the bar. Without explorer's taskbar (rs-shell), answer the bar position
         // ourselves: nobody else does.
+        if c.dw == 0 && c.cb >= 0x34 && !c.p.is_null() {
+            let data = std::slice::from_raw_parts(c.p, c.cb as usize);
+            if let Some(ans) = appbar_query_answer(data) {
+                return ans;
+            }
+        }
         let other = find_other("Shell_TrayWnd");
         if !other.is_null() {
             let mut r = 0usize;
@@ -927,6 +949,27 @@ mod tests {
                 NIN_POPUPCLOSE | (8 << 16),
             ]);
             DestroyWindow(owner);
+        }
+    }
+
+    #[test]
+    fn appbar_query_answers_external_state_queries_and_passes_self_or_writes_through() {
+        let make = |msg: u32, pid: u32| {
+            let mut d = vec![0u8; 0x40];
+            d[0x28..0x2C].copy_from_slice(&msg.to_le_bytes());
+            d[0x38..0x3C].copy_from_slice(&pid.to_le_bytes());
+            d
+        };
+        let other_pid = std::process::id().wrapping_add(1);
+        let want_state = if i18n::style::autohide() { ABS_AUTOHIDE as LRESULT } else { 0 };
+        unsafe {
+            assert_eq!(appbar_query_answer(&make(ABM_GETSTATE, other_pid)), Some(want_state));
+            if !i18n::style::autohide() {
+                assert_eq!(appbar_query_answer(&make(7, other_pid)), Some(0)); // ABM_GETAUTOHIDEBAR
+                assert_eq!(appbar_query_answer(&make(11, other_pid)), Some(0)); // ABM_GETAUTOHIDEBAREX
+            }
+            assert_eq!(appbar_query_answer(&make(ABM_GETSTATE, std::process::id())), None);
+            assert_eq!(appbar_query_answer(&make(3, other_pid)), None); // ABM_SETPOS
         }
     }
 }
