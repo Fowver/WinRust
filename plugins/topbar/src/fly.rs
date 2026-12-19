@@ -58,6 +58,7 @@ enum Act {
     CalNext,
     CalToday,
     CalDay(i32), // a day of the shown month: the reminders below are for it
+    RemInput,
     RemAdd,
     RemDel(usize), // the picked day's reminder, by row
     Note(u32), // dismiss this notification
@@ -139,6 +140,7 @@ static LNK_SEEN: Mutex<Option<std::collections::HashMap<Vec<u16>, (String, bool)
 const ROWS: usize = 10;
 const WM_APP_ICON: u32 = WM_APP + 20;
 const ICON_TIMER: usize = 7; // icons that finished loading are shown together, not with a repaint each
+const REM_CARET_TIMER: usize = 8; // blinks the calendar reminder input caret (distinct from ICON_TIMER)
 const WM_APP_APPS: u32 = WM_APP + 21;
 const ICON_CACHE_CAP: usize = 1024; // every Start entry is pre-warmed now: the cache must hold the whole list
 
@@ -163,6 +165,9 @@ thread_local! {
     static SELDAY: Cell<(i32, i32, i32)> = const { Cell::new((0, 0, 0)) }; // the day clicked in the month; 0 = today
     static REM_TEXT: RefCell<String> = const { RefCell::new(String::new()) }; // the reminder being typed
     static REM_PAST: Cell<bool> = const { Cell::new(false) }; // the last Add was refused: that time has passed
+    static REM_CARET_ON: Cell<bool> = const { Cell::new(true) };
+    static REM_SELALL: Cell<bool> = const { Cell::new(false) };
+    static IME_POS: Cell<Option<(i32, i32, i32)>> = const { Cell::new(None) }; // (x, top, bottom) in client px
     static NETS: RefCell<Vec<Net>> = const { RefCell::new(Vec::new()) };
     static CONN: RefCell<Option<Conn>> = const { RefCell::new(None) };
     static NO_ACCESS: Cell<bool> = const { Cell::new(false) };
@@ -354,7 +359,7 @@ pub fn is_open(k: Kind) -> bool {
 }
 
 pub fn has_text_input() -> bool {
-    matches!(FLY.get(), Some(Kind::Start)) || FLY.get() == Some(Kind::Wifi) && PASS.with_borrow(|pass| pass.is_some())
+    matches!(FLY.get(), Some(Kind::Start | Kind::Cal)) || FLY.get() == Some(Kind::Wifi) && PASS.with_borrow(|pass| pass.is_some())
 }
 
 pub fn any_open() -> bool {
@@ -477,8 +482,10 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
                 let (col, row) = ((first + d - 1) % 7, (first + d - 1) / 7);
                 (r(18 + 42 * col, CAL_TOP + 64 + 42 * row, 60 + 42 * col, CAL_TOP + 104 + 42 * row), Act::CalDay(d))
             }));
+            v.push((rem_input(w), Act::RemInput));
             v.push((rem_add(w), Act::RemAdd));
-            v.extend((0..crate::rem::on_day(pick_day()).len().min(REM_ROWS)).map(|i| (rem_del(w, i as i32), Act::RemDel(i))));
+            let past = REM_PAST.get();
+            v.extend((0..crate::rem::on_day(pick_day()).len().min(rem_visible_rows(past))).map(|i| (rem_del(w, i as i32, past), Act::RemDel(i))));
             if let Some(list) = crate::notif::LIST.lock().unwrap().as_ref().filter(|l| !l.is_empty()) {
                 v.push((r(w - 110, NOTE_Y + 6, w - 16, NOTE_Y + 34), Act::NoteClear));
                 v.extend(list.iter().take(crate::notif::ROWS).enumerate().flat_map(|(i, n)| {
@@ -676,6 +683,8 @@ pub fn close() {
     }
     START_HW.store(0, Relaxed);
     READ_TARGET.store(0, Relaxed);
+    IME_POS.set(None);
+    REM_SELALL.set(false);
     if h.is_null() {
         return;
     }
@@ -685,6 +694,7 @@ pub fn close() {
         GHOST.set((h, now_ms(), FIN.get()));
         KillTimer(h, 1);
         KillTimer(h, 2);
+        KillTimer(h, REM_CARET_TIMER);
         SetTimer(h, 3, 15, None);
     }
 }
@@ -902,6 +912,9 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         SELDAY.set((0, 0, 0)); // each opening starts on today
         REM_TEXT.set(String::new());
         REM_PAST.set(false);
+        REM_SELALL.set(false);
+        REM_CARET_ON.set(true);
+        IME_POS.set(None);
         match k {
             Kind::Wifi => {
                 // Until the first reply, do not offer an adapter/network from a previous opening.
@@ -1004,6 +1017,10 @@ fn open_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>) {
         }
         if !quiet {
             force_fg(hw);
+        }
+        if k == Kind::Cal {
+            place_ime(hw, k);
+            SetTimer(hw, REM_CARET_TIMER, 530, None);
         }
         crate::liquid::note("open: focused");
         if matches!(k, Kind::Quick | Kind::Wifi | Kind::Cal) {
@@ -1196,14 +1213,38 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             let t = display_now();
             CAL.set((t.wYear as i32, t.wMonth as i32));
             SELDAY.set((0, 0, 0));
+            REM_PAST.set(false);
         }
         Act::CalDay(d) => {
             let (y, m) = CAL.get();
             SELDAY.set((y, m, d));
+            REM_PAST.set(false);
+        }
+        Act::RemInput => {
+            let hw = FH.get();
+            REM_PAST.set(false);
+            REM_SELALL.set(false);
+            REM_CARET_ON.set(true);
+            if !hw.is_null() {
+                if GetForegroundWindow() != hw {
+                    force_fg(hw);
+                }
+                SetFocus(hw);
+                SetTimer(hw, REM_CARET_TIMER, 530, None);
+                place_ime(hw, Kind::Cal);
+            }
         }
         Act::RemAdd => {
+            let hw = FH.get();
             REM_PAST.set(false);
+            REM_SELALL.set(false);
+            REM_CARET_ON.set(true);
             rem_commit();
+            if !hw.is_null() {
+                SetFocus(hw);
+                SetTimer(hw, REM_CARET_TIMER, 530, None);
+                place_ime(hw, Kind::Cal);
+            }
         }
         Act::RemDel(i) => {
             if let Some(r) = crate::rem::on_day(pick_day()).get(i) {
@@ -1818,6 +1859,120 @@ fn glass_radius(k: Kind) -> i32 {
     }
 }
 
+// ---------- IME helpers ----------
+
+const IMR_QUERYCHARPOSITION: u32 = 0x0006;
+
+#[repr(C)]
+struct ImeCharPosition {
+    dw_size: u32,
+    dw_char_pos: u32,
+    pt: POINT,
+    c_line_height: u32,
+    rc_document: RECT,
+}
+
+unsafe fn is_ime_window(w: HWND) -> bool {
+    if w.is_null() {
+        return false;
+    }
+    let mut cls = [0u16; 64];
+    let n = GetClassNameW(w, cls.as_mut_ptr(), cls.len() as i32);
+    if n <= 0 {
+        return false;
+    }
+    let name = String::from_utf16_lossy(&cls[..n as usize]);
+    matches!(name.as_str(), "IME" | "MSCTFIME UI")
+}
+
+/// Anchors legacy IMM and TSF Chinese IME candidate/composition windows to the reminder input caret.
+unsafe fn place_ime(hw: HWND, k: Kind) {
+    use windows_sys::Win32::UI::Input::Ime::{CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, ImmGetContext, ImmReleaseContext, ImmSetCandidateWindow, ImmSetCompositionWindow};
+    if hw.is_null() || k != Kind::Cal {
+        return;
+    }
+    let inp = rem_input(size(Kind::Cal).0);
+    let mut sz: SIZE = zeroed();
+    let typed = REM_TEXT.with_borrow(|t| t.clone());
+    if !typed.is_empty() {
+        let dc = GetDC(hw);
+        if !dc.is_null() {
+            let font = CreateFontW(-sc(12), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(ui_face()).as_ptr());
+            let old = SelectObject(dc, font);
+            let wt = wide(&typed);
+            let len = wt.len().saturating_sub(1) as i32;
+            GetTextExtentPoint32W(dc, wt.as_ptr(), len, &mut sz);
+            SelectObject(dc, old);
+            DeleteObject(font);
+            ReleaseDC(hw, dc);
+        }
+    }
+    let x = (inp.left + sc(10) + sz.cx + sc(1)).min(inp.right - sc(8)).max(inp.left + sc(10));
+    let top = inp.top + sc(6);
+    let bottom = inp.bottom + sc(4);
+    let imc = ImmGetContext(hw);
+    if !imc.is_null() {
+        let mut cf: COMPOSITIONFORM = zeroed();
+        cf.dwStyle = CFS_POINT;
+        cf.ptCurrentPos = POINT { x, y: top };
+        ImmSetCompositionWindow(imc, &cf);
+        let mut cand: CANDIDATEFORM = zeroed();
+        cand.dwStyle = CFS_CANDIDATEPOS;
+        cand.ptCurrentPos = POINT { x, y: bottom };
+        ImmSetCandidateWindow(imc, &cand);
+        ImmReleaseContext(hw, imc);
+    }
+    IME_POS.set(Some((x, top, bottom)));
+}
+
+unsafe fn ime_request(hw: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    use windows_sys::Win32::UI::Input::Ime::{CANDIDATEFORM, CFS_CANDIDATEPOS, CFS_POINT, COMPOSITIONFORM, IMR_CANDIDATEWINDOW, IMR_COMPOSITIONWINDOW};
+    let Some((x, top, bottom)) = IME_POS.get() else { return 0 };
+    if lp == 0 {
+        return 0;
+    }
+    match wp as u32 {
+        IMR_COMPOSITIONWINDOW => {
+            let cf = lp as usize as *mut COMPOSITIONFORM;
+            (*cf).dwStyle = CFS_POINT;
+            (*cf).ptCurrentPos = POINT { x, y: top };
+            1
+        }
+        IMR_CANDIDATEWINDOW => {
+            let cand = lp as usize as *mut CANDIDATEFORM;
+            (*cand).dwIndex = 0;
+            (*cand).dwStyle = CFS_CANDIDATEPOS;
+            (*cand).ptCurrentPos = POINT { x, y: bottom };
+            1
+        }
+        IMR_QUERYCHARPOSITION => {
+            let p = lp as usize as *mut ImeCharPosition;
+            if ((*p).dw_size as usize) < size_of::<ImeCharPosition>() {
+                return 0;
+            }
+            let mut pt = POINT { x, y: top };
+            ClientToScreen(hw, &mut pt);
+            let mut rc: RECT = zeroed();
+            GetClientRect(hw, &mut rc);
+            let mut tl = POINT { x: rc.left, y: rc.top };
+            let mut br = POINT { x: rc.right, y: rc.bottom };
+            ClientToScreen(hw, &mut tl);
+            ClientToScreen(hw, &mut br);
+            (*p).pt = pt;
+            (*p).c_line_height = (bottom - top).max(sc(16)) as u32;
+            (*p).rc_document = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+            1
+        }
+        _ => 0,
+    }
+}
+
+unsafe fn rem_reset_caret(hw: HWND) {
+    REM_CARET_ON.set(true);
+    SetTimer(hw, REM_CARET_TIMER, 530, None);
+    place_ime(hw, Kind::Cal);
+}
+
 // ---------- window proc ----------
 
 unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -1831,6 +1986,32 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     let Some(k) = FLY.get() else { return DefWindowProcW(hw, msg, wp, lp) };
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
     match msg {
+        msg if msg == winrust_common::fg::WM_FORCE => {
+            winrust_common::fg::take_foreground(hw);
+            if k == Kind::Cal {
+                place_ime(hw, k);
+            }
+            return 0;
+        }
+        WM_SETCURSOR if k == Kind::Cal => {
+            let mut pt: POINT = zeroed();
+            GetCursorPos(&mut pt);
+            ScreenToClient(hw, &mut pt);
+            let inp = rem_input(size(Kind::Cal).0);
+            if pt.x >= inp.left && pt.x < inp.right && pt.y >= inp.top && pt.y < inp.bottom {
+                SetCursor(LoadCursorW(null_mut(), IDC_IBEAM));
+                return 1;
+            }
+            return DefWindowProcW(hw, msg, wp, lp);
+        }
+        WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_INPUTLANGCHANGE | WM_IME_SETCONTEXT | WM_SETFOCUS if k == Kind::Cal => {
+            place_ime(hw, k);
+            return DefWindowProcW(hw, msg, wp, lp);
+        }
+        WM_IME_REQUEST if k == Kind::Cal => {
+            let r = ime_request(hw, wp, lp);
+            return if r != 0 { r } else { DefWindowProcW(hw, msg, wp, lp) };
+        }
         READS_READY => deliver_reads(hw, k),
         WIFI_CHANGED if matches!(k, Kind::Quick | Kind::Wifi) => networks_changed(),
         BRIGHTNESS_CHANGED if k == Kind::Quick => {
@@ -1862,6 +2043,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             InvalidateRect(hw, null(), 0);
         }
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
+            // Focus moving briefly to an in-process IME window must not close the flyout.
+            if is_ime_window(lp as HWND) {
+                return 0;
+            }
             // A file drag that began elsewhere (desktop icon, folder window) deactivates this panel with the button still
             // down: keep Start open so the drop can land on it, and close once the button is up (timer 6).
             if k == Kind::Start && OPEN_PIN_GROUP.get().is_none() && GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
@@ -1885,6 +2070,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_TIMER if wp == CARET_TIMER_ID => {
             CARET_ON.set(!CARET_ON.get());
+            InvalidateRect(hw, null(), 0);
+        }
+        WM_TIMER if wp == REM_CARET_TIMER => {
+            REM_CARET_ON.set(!REM_CARET_ON.get());
             InvalidateRect(hw, null(), 0);
         }
         WM_TIMER => {
@@ -1971,6 +2160,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 } else {
                     run_act(a, rc, x);
                 }
+            } else if k == Kind::Cal {
+                SetFocus(hw);
+                place_ime(hw, k);
             }
             if FLY.get().is_some() {
                 InvalidateRect(hw, null(), 0);
@@ -2089,6 +2281,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
             if k == Kind::Cal && REM_TEXT.with_borrow(|t| !t.is_empty()) {
                 REM_TEXT.set(String::new()); // Esc clears the field first, the next one closes
+                REM_SELALL.set(false);
+                REM_PAST.set(false);
+                rem_reset_caret(hw);
             } else if k == Kind::Start && OPEN_PIN_GROUP.get().is_some() {
                 close_pin_group(hw, false); // Esc closes the group pop-up (and cancels any rename)
             } else if CTX.with_borrow(|c| c.is_some()) {
@@ -2107,6 +2302,14 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             InvalidateRect(hw, null(), 0);
             repaint_bar();
+        }
+        WM_KEYDOWN if k == Kind::Cal && wp as u16 == VK_DELETE => {
+            if REM_SELALL.replace(false) {
+                REM_TEXT.set(String::new());
+                REM_PAST.set(false);
+                rem_reset_caret(hw);
+                InvalidateRect(hw, null(), 0);
+            }
         }
         WM_KEYDOWN if k == Kind::Start && GROUP_RENAME.with_borrow(|r| r.is_some()) => {
             if handle_group_rename_key(hw, wp) {
@@ -2143,10 +2346,66 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 // typing in the calendar goes to the reminder field
                 REM_PAST.set(false);
                 match c {
-                    13 => rem_commit(),
-                    8 => _ = REM_TEXT.with_borrow_mut(|t| t.pop()),
-                    _ => if let Some(ch) = char::from_u32(c).filter(|_| c >= 32) { REM_TEXT.with_borrow_mut(|t| if t.chars().count() < 80 { t.push(ch) }) },
+                    1 => {
+                        if REM_TEXT.with_borrow(|t| !t.is_empty()) {
+                            REM_SELALL.set(true); // Ctrl+A
+                        }
+                    }
+                    22 => {
+                        // Ctrl+V: paste first non-empty line, stripping control characters
+                        if let Some(clip) = crate::hist::get_text_capped(hw, 80)
+                            && let Some(line) = clip.lines().find(|l| !l.trim().is_empty())
+                        {
+                            REM_TEXT.with_borrow_mut(|t| {
+                                if REM_SELALL.replace(false) {
+                                    t.clear();
+                                }
+                                for ch in line.chars().filter(|ch| !ch.is_control()) {
+                                    if t.chars().count() >= 80 {
+                                        break;
+                                    }
+                                    t.push(ch);
+                                }
+                            });
+                        }
+                    }
+                    127 => {
+                        // Ctrl+Backspace: delete the last word (UTF-8 safe)
+                        REM_TEXT.with_borrow_mut(|t| {
+                            if REM_SELALL.replace(false) {
+                                t.clear();
+                            } else {
+                                let trimmed = t.trim_end().len();
+                                let cut = t[..trimmed].rfind(char::is_whitespace).map_or(0, |i| i + t[i..].chars().next().map_or(1, char::len_utf8));
+                                t.truncate(cut);
+                            }
+                        });
+                    }
+                    13 => {
+                        REM_SELALL.set(false);
+                        rem_commit();
+                    }
+                    8 => {
+                        REM_TEXT.with_borrow_mut(|t| {
+                            if REM_SELALL.replace(false) {
+                                t.clear();
+                            } else {
+                                t.pop();
+                            }
+                        });
+                    }
+                    _ => if let Some(ch) = char::from_u32(c).filter(|_| c >= 32) {
+                        REM_TEXT.with_borrow_mut(|t| {
+                            if REM_SELALL.replace(false) {
+                                t.clear();
+                            }
+                            if t.chars().count() < 80 {
+                                t.push(ch);
+                            }
+                        });
+                    },
                 }
+                rem_reset_caret(hw);
             } else if k == Kind::Start && GROUP_RENAME.with_borrow(|r| r.is_some()) {
                 handle_group_rename_char(hw, c);
             } else if k == Kind::Wifi && PASS.with_borrow(|p| p.is_some()) {

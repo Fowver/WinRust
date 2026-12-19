@@ -35,6 +35,74 @@ fn save(v: &[Rem]) {
     let _ = std::fs::write(file(), s);
 }
 
+fn ascii_digit(c: char) -> Option<u32> {
+    match c {
+        '0'..='9' => Some(c as u32 - '0' as u32),
+        '０'..='９' => Some(c as u32 - '０' as u32),
+        _ => None,
+    }
+}
+
+fn parse_digits(s: &str, max: usize) -> Option<(i32, usize, &str)> {
+    let mut val = 0i32;
+    let mut count = 0usize;
+    let mut idx = 0usize;
+    for (byte_i, ch) in s.char_indices() {
+        if count == max {
+            break;
+        }
+        let Some(d) = ascii_digit(ch) else {
+            break;
+        };
+        val = val * 10 + d as i32;
+        count += 1;
+        idx = byte_i + ch.len_utf8();
+    }
+    (count > 0).then_some((val, count, &s[idx..]))
+}
+
+/// Parses a leading time expression (`15:30`, `15：30`, `15:30打电话`, `17点`, `17点半`, `17点05分`)
+/// with support for fullwidth digits, fullwidth colon, and fullwidth spaces.
+fn parse_leading_time(s: &str) -> Option<((i32, i32), &str)> {
+    let (h, _, after_h) = parse_digits(s, 2)?;
+    let mut chars = after_h.chars();
+    let sep = chars.next()?;
+    let after_sep = chars.as_str();
+    let (m, rest) = match sep {
+        ':' | '：' => {
+            let (m, m_digits, rest) = parse_digits(after_sep, 2)?;
+            if rest.chars().next().is_some_and(|c| ascii_digit(c).is_some()) {
+                return None; // reject 3+ minute digits such as "12:345"
+            }
+            if m_digits == 1 && rest.chars().next().is_some_and(|c| !c.is_whitespace()) {
+                return None; // avoid misreading tokens like "1:2abc"
+            }
+            (m, rest)
+        }
+        '点' | '點' | '时' | '時' => {
+            if let Some(rest) = after_sep.strip_prefix('半') {
+                (30, rest)
+            } else if let Some(rest) = after_sep.strip_prefix('整') {
+                (0, rest)
+            } else if let Some((m, _, rest)) = parse_digits(after_sep, 2) {
+                if rest.chars().next().is_some_and(|c| ascii_digit(c).is_some()) {
+                    return None;
+                }
+                let rest = rest.strip_prefix('分').unwrap_or(rest);
+                (m, rest)
+            } else {
+                (0, after_sep)
+            }
+        }
+        _ => return None,
+    };
+    if (0..24).contains(&h) && (0..60).contains(&m) {
+        Some(((h, m), rest.trim()))
+    } else {
+        None
+    }
+}
+
 /// "15:30 call mum" → 15:30 on `day`; without a time: 09:00, or an hour from now when the day is today.
 pub fn parse(input: &str, day: (i32, i32, i32), now: (i32, i32, i32, i32, i32)) -> Option<Rem> {
     let s: String = input.chars().map(|c| if c == '|' || c.is_control() { ' ' } else { c }).collect();
@@ -42,10 +110,9 @@ pub fn parse(input: &str, day: (i32, i32, i32), now: (i32, i32, i32, i32, i32)) 
     if s.is_empty() {
         return None;
     }
-    let (first, rest) = s.split_once(' ').unwrap_or((s, ""));
-    let timed = first.split_once(':').and_then(|(h, m)| Some((h.parse::<i32>().ok()?, m.parse::<i32>().ok()?))).filter(|&(h, m)| (0..24).contains(&h) && (0..60).contains(&m));
-    let ((h, m), text) = match timed {
-        Some(hm) => (hm, if rest.trim().is_empty() { "Reminder" } else { rest.trim() }),
+    let default_text = t!("Напоминание", "Reminder", ja: "リマインダー", pt: "Lembrete", zh: "提醒", tw: "提醒");
+    let ((h, m), text) = match parse_leading_time(s) {
+        Some((hm, rest)) => (hm, if rest.is_empty() { default_text } else { rest }),
         None => {
             let later = (now.3 * 60 + now.4 + 60).min(23 * 60 + 59);
             (if day == (now.0, now.1, now.2) { (later / 60, later % 60) } else { (9, 0) }, s)
@@ -101,7 +168,8 @@ pub fn check() {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
         let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
         let body: String = due.iter().map(|r| format!("{:02}:{:02}  {}", r.at.3, r.at.4, r.text)).collect::<Vec<_>>().join("\n");
-        unsafe { MessageBoxW(std::ptr::null_mut(), wide(&body).as_ptr(), wide("Reminder").as_ptr(), MB_TOPMOST | MB_SETFOREGROUND | MB_ICONINFORMATION) };
+        let title = t!("Напоминание", "Reminder", ja: "リマインダー", pt: "Lembrete", zh: "提醒", tw: "提醒");
+        unsafe { MessageBoxW(std::ptr::null_mut(), wide(&body).as_ptr(), wide(title).as_ptr(), MB_TOPMOST | MB_SETFOREGROUND | MB_ICONINFORMATION) };
     });
 }
 
@@ -118,6 +186,22 @@ mod tests {
         assert_eq!(parse("25:00 x", (2026, 12, 10), NOW).unwrap().text, "25:00 x"); // not a time: all text
         assert!(parse("   ", (2026, 12, 10), NOW).is_none());
         assert_eq!(parse("9:05 a|b", (2026, 12, 10), NOW).unwrap().text, "a b");
+    }
+
+    #[test]
+    fn chinese_and_fullwidth_times() {
+        let day = (2026, 12, 19);
+        assert_eq!(parse("15：30 打电话", day, NOW).unwrap(), Rem { at: (2026, 12, 19, 15, 30), text: "打电话".into() });
+        assert_eq!(parse("15:30打电话", day, NOW).unwrap(), Rem { at: (2026, 12, 19, 15, 30), text: "打电话".into() });
+        assert_eq!(parse("15：30打电话", day, NOW).unwrap(), Rem { at: (2026, 12, 19, 15, 30), text: "打电话".into() });
+        assert_eq!(parse("１５：３０　打电话", day, NOW).unwrap(), Rem { at: (2026, 12, 19, 15, 30), text: "打电话".into() });
+        assert_eq!(parse("17点 开会", day, NOW).unwrap(), Rem { at: (2026, 12, 19, 17, 0), text: "开会".into() });
+        assert_eq!(parse("17点半开会", day, NOW).unwrap(), Rem { at: (2026, 12, 19, 17, 30), text: "开会".into() });
+        assert_eq!(parse("17点05分开会", day, NOW).unwrap(), Rem { at: (2026, 12, 19, 17, 5), text: "开会".into() });
+        assert_eq!(parse("12:345 x", (2026, 12, 10), NOW).unwrap().text, "12:345 x");
+        assert_eq!(parse("1:2abc", (2026, 12, 10), NOW).unwrap().text, "1:2abc");
+        assert_eq!(parse("25点 开会", (2026, 12, 10), NOW).unwrap().text, "25点 开会");
+        assert_eq!(parse("18:00", day, NOW).unwrap().at, (2026, 12, 19, 18, 0));
     }
 
     #[test]

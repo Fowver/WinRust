@@ -66,12 +66,33 @@ pub(super) fn pick_day() -> (i32, i32, i32) {
     if p.0 == 0 { let n = crate::rem::now(); (n.0, n.1, n.2) } else { p }
 }
 
+/// The reminder section day heading: "2026年12月19日" in CJK locales, "19 December 2026" elsewhere.
+pub(super) fn rem_day_title(y: i32, m: i32, d: i32) -> String {
+    match winrust_common::lang!() {
+        winrust_common::Lang::Ja | winrust_common::Lang::Zh | winrust_common::Lang::ZhTw => format!("{y}年{m}月{d}日"),
+        _ => format!("{d} {}", month_title(y, m)),
+    }
+}
+
+/// How many reminder rows fit when the "time already passed" warning is shown or hidden.
+pub(super) fn rem_visible_rows(past: bool) -> usize {
+    if past { REM_ROWS.saturating_sub(1) } else { REM_ROWS }
+}
+
+/// Top y (logical px) of reminder row `i`, shifted down when the past-time warning is visible.
+pub(super) fn rem_row_top(i: i32, past: bool) -> i32 {
+    CAL_H + if past { 98 } else { 74 } + 30 * i
+}
+
 /// The input pill, its Add button, and the delete button of reminder row `i`.
 pub(super) fn rem_input(w: i32) -> RECT { r(16, CAL_H + 38, w - 72, CAL_H + 68) }
 
 pub(super) fn rem_add(w: i32) -> RECT { r(w - 66, CAL_H + 38, w - 16, CAL_H + 68) }
 
-pub(super) fn rem_del(w: i32, i: i32) -> RECT { r(w - 44, CAL_H + 74 + 30 * i, w - 18, CAL_H + 100 + 30 * i) }
+pub(super) fn rem_del(w: i32, i: i32, past: bool) -> RECT {
+    let top = rem_row_top(i, past);
+    r(w - 44, top, w - 18, top + 26)
+}
 
 /// Adds what is typed as a reminder for the picked day (Enter / the Add button).
 pub(super) fn rem_commit() {
