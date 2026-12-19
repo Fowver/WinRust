@@ -6,7 +6,7 @@ use super::*;
 thread_local! {
     pub(super) static DESK_T: Cell<u64> = const { Cell::new(0) }; // last moment the bar had a reason to stay on the desktop
     pub(super) static FS_OFF: Cell<u64> = const { Cell::new(0) }; // when a fullscreen window was last missing, ms (0 = it is there)
-    pub(super) static FS_POLL: Cell<bool> = const { Cell::new(true) }; // timer 3 runs (set in main)
+    pub(super) static FS_POLL_MS: Cell<u32> = const { Cell::new(250) }; // timer 3 period in ms (0 = off; set to 250 in main)
 }
 
 /// True when the foreground window covers the whole primary monitor (game, F11 video, presentation).
@@ -139,13 +139,11 @@ pub(super) unsafe fn fs_settled(now_fs: bool) -> bool {
     if !FULLSCREEN.load(Relaxed) {
         return false;
     }
-    if now_ms().saturating_sub(FS_LEFT.get()) < 1500 {
-        FS_OFF.set(0);
-        return false;
-    }
-    // the same window back with a frame (video left fullscreen) or gone: no game switching, no wait (#269)
+    let fg = GetForegroundWindow();
     let w = FS_WND.get() as HWND;
-    if !w.is_null() && (IsWindow(w) == 0 || (GetForegroundWindow() == w && IsIconic(w) == 0 && GetWindowLongW(w, GWL_STYLE) as u32 & WS_CAPTION == WS_CAPTION)) {
+    let fg_ready = !fg.is_null() && IsWindowVisible(fg) != 0 && IsIconic(fg) == 0;
+    let fs_gone = !w.is_null() && (IsWindow(w) == 0 || IsIconic(w) != 0);
+    if now_ms().saturating_sub(FS_LEFT.get()) < 1500 || fg_ready || fs_gone {
         FS_OFF.set(0);
         return false;
     }
@@ -275,12 +273,17 @@ pub(super) unsafe fn fs_update(hwnd: HWND) {
         }
         bar_snap(hwnd);
     }
-    // the 250 ms watch is only needed while the pointer decides (auto-hide, dock, bar away); otherwise
-    // the foreground event, ABN_FULLSCREENAPP and the 1 s tick call this
-    let poll = i18n::style::autohide() || dock() || DESK_HIDE.load(Relaxed) || FS_OFF.get() != 0;
-    if FS_POLL.replace(poll) != poll {
-        if poll {
-            SetTimer(hwnd, 3, 250, None);
+    // Poll quickly while fullscreen so exiting F11/video restores the bar right away instead of waiting for the 1 s tick.
+    let poll_ms = if FULLSCREEN.load(Relaxed) || FS_OFF.get() != 0 {
+        50
+    } else if i18n::style::autohide() || dock() || DESK_HIDE.load(Relaxed) {
+        250
+    } else {
+        0
+    };
+    if FS_POLL_MS.replace(poll_ms) != poll_ms {
+        if poll_ms > 0 {
+            SetTimer(hwnd, 3, poll_ms, None);
         } else {
             KillTimer(hwnd, 3);
         }

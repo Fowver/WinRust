@@ -157,14 +157,14 @@ fn jd_from_ymd(mut y: i32, mut m: i32, d: i32) -> f64 {
 
 fn sun_apparent_lon(jd: f64) -> f64 {
     let t = (jd - 2_451_545.0) / 36_525.0;
-    let l0 = 280.46646 + t * (36_000.76983 + t * 0.000_3032);
-    let m = 357.52911 + t * (35_999.05029 - t * 0.000_1537);
+    let l0 = 280.46646 + t * (36000.76983 + t * 0.0003032);
+    let m = 357.52911 + t * (35999.05029 - t * 0.0001537);
     let mr = m.to_radians();
-    let c = (1.914_602 - t * (0.004_817 + 0.000_014 * t)) * mr.sin()
-        + (0.019_993 - 0.000_101 * t) * (2.0 * mr).sin()
-        + 0.000_289 * (3.0 * mr).sin();
+    let c = (1.914602 - t * (0.004817 + 0.000014 * t)) * mr.sin()
+        + (0.019993 - 0.000101 * t) * (2.0 * mr).sin()
+        + 0.000289 * (3.0 * mr).sin();
     let omega = (125.04 - 1934.136 * t).to_radians();
-    (l0 + c - 0.005_69 - 0.004_78 * omega.sin()).rem_euclid(360.0)
+    (l0 + c - 0.00569 - 0.00478 * omega.sin()).rem_euclid(360.0)
 }
 
 /// Returns the solar term falling on the Beijing calendar date `(y, m, d)`, if any.

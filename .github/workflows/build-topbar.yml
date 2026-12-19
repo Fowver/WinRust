@@ -14,7 +14,17 @@ jobs:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - name: Clippy topbar
-        run: cargo clippy -p topbar --all-targets -- -D warnings
+        shell: pwsh
+        run: |
+          $out = cargo clippy -p topbar --all-targets --message-format=short -- -D warnings 2>&1
+          $code = $LASTEXITCODE
+          $out | ForEach-Object { Write-Host $_ }
+          if ($code -ne 0) {
+            $out | Select-String -Pattern 'error|warning' | Select-Object -First 25 | ForEach-Object {
+              Write-Host "::error::$($_.Line)"
+            }
+            exit $code
+          }
       - name: Test topbar
         run: cargo test -p topbar
       - name: Build release topbar

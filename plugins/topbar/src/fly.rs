@@ -5,7 +5,7 @@ mod start;
 mod start_pins_ui;
 mod radio;
 mod calendar;
-mod lunar;
+pub(super) mod lunar;
 mod tiles;
 mod menus;
 mod admin;
